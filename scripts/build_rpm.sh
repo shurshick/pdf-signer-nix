@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${VERSION:-0.2.13}"
+VERSION="${VERSION:-0.3.0}"
 RELEASE="${RELEASE:-1}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RPMROOT="$(mktemp -d)"
@@ -55,8 +55,8 @@ install -D -m 0644 %{_sourcedir}/README.md %{buildroot}/usr/share/doc/pdf-signer
 /usr/share/doc/pdf-signer-nix/README.md
 
 %changelog
-* Wed Jul 01 2026 Александр Коваленко <shurshick@bk.ru> ${VERSION}-${RELEASE}
-- Initial pdf-signer-nix release.
+* Mon Dec 28 2026 Александр Коваленко <shurshick@bk.ru> ${VERSION}-${RELEASE}
+- New desktop layout and signing workflow fixes.
 EOF
 
 rpmbuild -bb "${RPMROOT}/SPECS/pdf-signer-nix.spec" --define "_topdir ${RPMROOT}"

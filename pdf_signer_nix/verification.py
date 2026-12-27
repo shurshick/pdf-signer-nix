@@ -16,7 +16,17 @@ from .models import VerificationReport
 def verify_file(path: Path) -> VerificationReport:
     target = Path(path)
     report = VerificationReport(file_path=target, format=target.suffix.lstrip(".").upper())
-    if not target.exists():
+    try:
+        return _verify_target(target, report)
+    except Exception as exc:
+        report.status = "INVALID"
+        report.status_description = f"Проверка не завершена: {exc}"
+        report.errors.append(report.status_description)
+        return report
+
+
+def _verify_target(target: Path, report: VerificationReport) -> VerificationReport:
+    if not target.is_file():
         report.status = "INVALID"
         report.status_description = "Файл не найден."
         report.errors.append(report.status_description)
@@ -38,7 +48,10 @@ def verify_detached(path: Path, report: VerificationReport | None = None) -> Ver
     report = report or VerificationReport(file_path=path, format=path.suffix.lstrip(".").upper())
     content = find_detached_content(path)
     if content is None:
-        report.warnings.append("Рядом не найден исходный PDF. Полная detached-проверка недоступна.")
+        report.status_description = "Рядом не найден исходный PDF. Проверка не выполнена."
+        report.warnings.append(report.status_description)
+        populate_report_from_cms(report, path.read_bytes())
+        return report
 
     ok, output = verify_signature(path, content)
     report.raw_output = output
@@ -47,12 +60,12 @@ def verify_detached(path: Path, report: VerificationReport | None = None) -> Ver
     report.pdf_readable = content is not None and is_pdf_readable(content)
     populate_report_from_cms(report, path.read_bytes())
 
-    if ok and content is not None:
+    if ok and report.pdf_readable:
         report.status = "VALID"
         report.status_description = "Открепленная подпись корректна."
     elif ok:
         report.status = "WARNING"
-        report.status_description = "Контейнер читается, но для полной проверки нужен исходный PDF."
+        report.status_description = "Подпись проверена, но PDF не читается."
     else:
         report.status = "INVALID"
         report.status_description = output or "Проверка открепленной подписи завершилась ошибкой."
@@ -102,9 +115,12 @@ def verify_pdf(path: Path, report: VerificationReport | None = None) -> Verifica
 
 def populate_report_from_cms(report: VerificationReport, cms_bytes: bytes) -> None:
     try:
-        content_info = asn1cms.ContentInfo.load(cms_bytes)
+        _read_cms(report, asn1cms.ContentInfo.load(cms_bytes))
     except Exception:
-        return
+        report.warnings.append("Не удалось прочитать данные сертификата из CMS.")
+
+
+def _read_cms(report, content_info):
     if content_info["content_type"].native != "signed_data":
         return
 
@@ -117,6 +133,7 @@ def populate_report_from_cms(report: VerificationReport, cms_bytes: bytes) -> No
         parts = [part for part in (digest_algorithm, signature_algorithm) if part]
         if parts:
             report.certificate.signature_algorithm = " / ".join(parts)
+        report.has_timestamp = any(a["type"].native == "signature_time_stamp_token" for a in signer_info["unsigned_attrs"] or [])
         signed_attrs = signer_info["signed_attrs"]
         if signed_attrs is not None:
             for attr in signed_attrs:
@@ -141,7 +158,7 @@ def populate_report_from_cms(report: VerificationReport, cms_bytes: bytes) -> No
     if not report.certificate.signature_algorithm:
         report.certificate.signature_algorithm = certificate["signature_algorithm"]["algorithm"].native or ""
     if not report.certificate_chain_status:
-        report.certificate_chain_status = "Извлечено из CMS"
+        report.certificate_chain_status = "Нет данных о проверке цепочки"
 
 
 def find_signing_certificate(signed_data) -> object | None:
@@ -172,14 +189,11 @@ def find_signing_certificate(signed_data) -> object | None:
                 if extension["extn_id"].native == "key_identifier":
                     if extension["extn_value"].native == signer_id.native:
                         return certificate
-    for cert_choice in certificates:
-        if cert_choice.name == "certificate":
-            return cert_choice.chosen
     return None
 
 
 def extract_pdf_signature(path: Path, reader: PdfReader) -> dict[str, bytes] | None:
-    fields = reader.trailer.get("/Root", {}).get("/AcroForm")
+    fields = reader.trailer["/Root"].get("/AcroForm")
     if fields is None:
         return None
     field_list = fields.get_object().get("/Fields", [])
@@ -189,21 +203,30 @@ def extract_pdf_signature(path: Path, reader: PdfReader) -> dict[str, bytes] | N
     if not signatures:
         return None
 
-    signature = signatures[-1]
+    if len(signatures) > 1:
+        raise ValueError("В PDF несколько подписей. Нужна проверка всех редакций внешним средством.")
+    signature = signatures[0]
     contents = signature.get("/Contents")
     byte_range = signature.get("/ByteRange")
-    if contents is None or byte_range is None or len(byte_range) < 4:
-        return None
+    if contents is None or byte_range is None or len(byte_range) != 4:
+        raise ValueError("Некорректное поле подписи PDF.")
 
     if hasattr(contents, "original_bytes"):
         signature_bytes = bytes(contents.original_bytes)
     else:
         signature_bytes = bytes(contents)
-    signature_bytes = signature_bytes.rstrip(b"\x00")
+    from asn1crypto.parser import peek
+    try:
+        signature_bytes = signature_bytes[:peek(signature_bytes)]
+    except ValueError:
+        signature_bytes = signature_bytes.rstrip(b"\x00")
 
     file_bytes = path.read_bytes()
     signed_parts = bytearray()
     numbers = [int(value) for value in byte_range]
+    start, end, resume, tail = numbers
+    if start != 0 or not 0 < end < resume <= len(file_bytes) or tail < 0 or resume + tail != len(file_bytes):
+        raise ValueError("Подпись не охватывает текущую версию PDF.")
     for index in range(0, len(numbers), 2):
         offset = numbers[index]
         length = numbers[index + 1]
@@ -220,6 +243,8 @@ def collect_signature_dicts(field, signatures: list[dict]) -> None:
 
 
 def find_detached_content(signature_path: Path) -> Path | None:
+    if signature_path.stem.lower().endswith(".pdf") and signature_path.with_suffix("").is_file():
+        return signature_path.with_suffix("")
     exact = signature_path.with_suffix(".pdf")
     if exact.exists():
         return exact
@@ -251,6 +276,7 @@ def report_to_text(report: VerificationReport) -> str:
         f"Signature exists: {'yes' if report.signature_exists else 'no'}",
         f"Signature container valid: {'yes' if report.signature_container_valid else 'no'}",
         f"PDF readable: {'yes' if report.pdf_readable else 'no'}",
+        f"Signing date: {report.signing_date or '-'}",
         f"Certificate chain: {report.certificate_chain_status or '-'}",
         "",
         "Certificate",
@@ -303,6 +329,7 @@ def report_to_html(report: VerificationReport) -> str:
         + row("Signature exists", "yes" if report.signature_exists else "no")
         + row("Signature container valid", "yes" if report.signature_container_valid else "no")
         + row("PDF readable", "yes" if report.pdf_readable else "no")
+        + row("Signing date", report.signing_date)
         + row("Certificate chain", report.certificate_chain_status or "-")
         + "</table><h2>Certificate</h2><table>"
         + row("Subject", report.certificate.subject)

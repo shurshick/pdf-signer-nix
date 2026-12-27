@@ -6,9 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from pypdf import PdfReader, PdfWriter
+from pypdf import PdfReader, PdfWriter, Transformation
 from reportlab.lib.colors import Color
-from reportlab.lib.pagesizes import portrait
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.pdfbase.ttfonts import TTFont
@@ -56,17 +55,27 @@ class StampLayoutResult:
 def stamp_pdf(input_pdf: Path, output_pdf: Path, cert: Certificate, settings: StampSettings) -> Path:
     settings = settings.clone().normalize()
     reader = PdfReader(str(input_pdf))
-    writer = PdfWriter()
+    if not reader.pages:
+        raise ValueError("В PDF нет страниц.")
+    if any(field.get("/FT") == "/Sig" and field.get("/V") for field in (reader.get_fields() or {}).values()):
+        raise ValueError("PDF уже подписан. Для штампа выберите оригинал без подписи.")
+    writer = PdfWriter(clone_from=reader)
     page_indexes = selected_pages(len(reader.pages), settings)
-    for index, page in enumerate(reader.pages):
+    for index, page in enumerate(writer.pages):
         if index in page_indexes:
-            width = float(page.mediabox.width)
-            height = float(page.mediabox.height)
+            width = float(page.cropbox.width)
+            height = float(page.cropbox.height)
+            if page.rotation % 180:
+                width, height = height, width
+            if settings.width_points + 4 > width or settings.height_points + 4 > height:
+                raise ValueError(f"Страница {index + 1}: штамп не помещается на странице.")
             stamp_rect = choose_stamp_rect(page, width, height, settings)
             overlay = make_overlay(width, height, stamp_rect, cert, settings)
             overlay_page = PdfReader(overlay).pages[0]
-            page.merge_page(overlay_page)
-        writer.add_page(page)
+            transform = Transformation().rotate(page.rotation)
+            left, bottom = map(float, page.cropbox.lower_left)
+            dx, dy = transform.apply_on((width, height))
+            page.merge_transformed_page(overlay_page, transform.translate(left - min(dx, 0), bottom - min(dy, 0)))
     output_pdf.parent.mkdir(parents=True, exist_ok=True)
     with output_pdf.open("wb") as stream:
         writer.write(stream)
@@ -135,22 +144,22 @@ def extract_text_rects(page) -> list[Rect]:
 
 def make_overlay(page_width: float, page_height: float, rect: Rect, cert: Certificate, settings: StampSettings) -> io.BytesIO:
     packet = io.BytesIO()
-    c = canvas.Canvas(packet, pagesize=portrait((page_width, page_height)))
+    c = canvas.Canvas(packet, pagesize=(page_width, page_height))
     font_name = ensure_stamp_font()
-    c.setFillAlpha(settings.opacity)
-    c.setStrokeAlpha(settings.opacity)
     c.setStrokeColor(STAMP_BLUE)
     c.setFillColor(STAMP_BLUE)
+    c.setFillAlpha(settings.opacity)
+    c.setStrokeAlpha(settings.opacity)
     c.roundRect(rect.x, rect.y, rect.width, rect.height, 4, stroke=1, fill=0)
 
     text_left = rect.x + 8
     if settings.logo_path:
-        logo_width = min(42, rect.width * 0.22) * settings.logo_scale
+        logo_width = logo_size(settings)
         draw_logo(c, rect, settings, logo_width)
         text_left += min(logo_width + 8, rect.width * 0.28)
 
     layout = validate_stamp_layout(settings, cert, max_width=rect.width - (text_left - rect.x) - 8)
-    y = rect.top - 11
+    y = rect.top - layout.font_size - 4
     line_height = max(layout.font_size + 1.4, layout.font_size * 1.22)
     c.setFont(font_name, layout.font_size)
     for line in layout.wrapped_lines:
@@ -177,6 +186,10 @@ def draw_logo(c: canvas.Canvas, rect: Rect, settings: StampSettings, size: float
         return
 
 
+def logo_size(settings: StampSettings) -> float:
+    return min(42 * settings.logo_scale, settings.height_points - 12, settings.width_points * 0.28 - 8)
+
+
 def validate_stamp_layout(settings: StampSettings, cert: Certificate | None = None, *, max_width: float | None = None) -> StampLayoutResult:
     settings = settings.clone().normalize()
     errors: list[str] = []
@@ -187,13 +200,13 @@ def validate_stamp_layout(settings: StampSettings, cert: Certificate | None = No
     if settings.min_font_size < 6 or settings.font_size < 6:
         errors.append("Размер шрифта не может быть меньше 6 pt.")
 
-    inner_width = max_width if max_width is not None else settings.width_points - 12
+    inner_width = max_width if max_width is not None else settings.width_points - 16 - (logo_size(settings) + 8 if settings.logo_path else 0)
     inner_height = settings.height_points - 10
     font_size = settings.font_size
     font_name = ensure_stamp_font()
     wrapped = wrap_stamp_lines(stamp_lines(cert or Certificate(), settings), inner_width, font_size, font_name=font_name)
     while font_size > settings.min_font_size and not text_fits(wrapped, inner_height, font_size):
-        font_size -= 0.5
+        font_size = max(settings.min_font_size, font_size - 0.5)
         wrapped = wrap_stamp_lines(stamp_lines(cert or Certificate(), settings), inner_width, font_size, font_name=font_name)
 
     if not text_fits(wrapped, inner_height, font_size):
@@ -215,8 +228,10 @@ def stamp_lines(cert: Certificate, settings: StampSettings, sign_time: datetime 
     lines = ["Документ подписан электронной подписью"]
 
     serial = cert.serial or "-"
-    lines.append(f"Сертификат: {serial}")
-    lines.append(f"Владелец: {cert.owner or '-'}")
+    if settings.include_serial:
+        lines.append(f"Сертификат: {serial}")
+    if settings.include_owner:
+        lines.append(f"Владелец: {cert.owner or '-'}")
     valid_from = _date_only(cert.not_before)
     valid_to = _date_only(cert.not_after)
     lines.append(f"Действителен: с {valid_from} по {valid_to}")
@@ -240,6 +255,8 @@ def stamp_lines(cert: Certificate, settings: StampSettings, sign_time: datetime 
     if settings.include_date:
         template = "%d.%m.%Y %H:%M:%S" if settings.include_time else "%d.%m.%Y"
         lines.append(f"Дата: {now.strftime(template)}")
+    elif settings.include_time:
+        lines.append(f"Время: {now:%H:%M:%S}")
     if settings.include_custom_text and settings.custom_text:
         lines.extend(line.strip() for line in settings.custom_text.splitlines() if line.strip())
     return lines
@@ -251,19 +268,20 @@ def wrap_stamp_lines(lines: list[str], max_width: float, font_size: float, font_
         text = line.strip()
         if not text:
             continue
-        words = text.split()
-        current = words[0]
-        for word in words[1:]:
-            candidate = f"{current} {word}"
+        current = ""
+        for word in text.split():
+            candidate = f"{current} {word}".strip()
             if stringWidth(candidate, font_name, font_size) <= max_width:
                 current = candidate
-            else:
+                continue
+            if current:
                 wrapped.append(current)
-                current = word
-        while stringWidth(current, font_name, font_size) > max_width and len(current) > 1:
-            split = max(1, int(len(current) * max_width / max(stringWidth(current, font_name, font_size), 1)))
-            wrapped.append(current[:split].rstrip())
-            current = current[split:].lstrip()
+            current = ""
+            for char in word:
+                if current and stringWidth(current + char, font_name, font_size) > max_width:
+                    wrapped.append(current)
+                    current = ""
+                current += char
         wrapped.append(current)
     return wrapped
 

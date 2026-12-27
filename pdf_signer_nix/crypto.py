@@ -46,7 +46,7 @@ class ToolPaths:
 
     @property
     def has_crypto_pro(self) -> bool:
-        return self.certmgr is not None and (self.csptest is not None or self.cryptcp is not None)
+        return self.certmgr is not None and self.csptest is not None
 
 
 class CryptoProError(RuntimeError):
@@ -84,7 +84,12 @@ def discover_tools() -> ToolPaths:
 
 
 def run_command(args: list[str], timeout: int = 120) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(args, text=False, capture_output=True, timeout=timeout, check=False)
+    try:
+        return subprocess.run(args, text=False, capture_output=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise CryptoProError(f"{args[0]} не отвечает более {timeout} с.") from exc
+    except OSError as exc:
+        raise CryptoProError(f"Ошибка запуска {args[0]}: {exc}") from exc
 
 
 def decode_tool_output(data: bytes | str | None) -> str:
@@ -285,7 +290,7 @@ def sign_detached(input_path: Path, output_sig: Path, cert: Certificate, tools: 
         str(output_sig),
     ]
     proc = run_command(args, timeout=240)
-    if proc.returncode != 0 or not output_sig.exists():
+    if proc.returncode != 0 or not output_sig.is_file() or not output_sig.stat().st_size:
         raise CryptoProError(format_tool_error("Ошибка создания .sig", proc))
     return output_sig
 
@@ -301,7 +306,7 @@ def sign_embedded_pdf(
     if tools.csptest is None:
         raise CryptoProError(
             "csptest не найден. Для встроенной PDF-подписи требуется CryptoPro csptest. "
-            "Без него можно создать только открепленную .sig подпись."
+            "Он также нужен для открепленной подписи."
         )
     selector = cert.thumbprint or cert.owner
     if not selector:

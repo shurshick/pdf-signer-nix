@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
-from datetime import datetime, UTC
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -36,9 +36,9 @@ def load_settings(path: Path | None = None) -> dict:
         return default_settings()
     try:
         payload = json.loads(target.read_text(encoding="utf-8"))
-    except Exception:
+        return merge_settings(payload)
+    except (OSError, ValueError, TypeError, OverflowError, AttributeError):
         return default_settings()
-    return merge_settings(payload)
 
 
 def save_settings(settings: dict, path: Path | None = None) -> None:
@@ -54,7 +54,7 @@ def export_settings(target: Path, settings: dict) -> None:
     payload = {
         "app": "pdf-signer-nix",
         "appVersion": __version__,
-        "exportedAtUtc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "exportedAtUtc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "settings": normalized,
     }
     target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -63,6 +63,13 @@ def export_settings(target: Path, settings: dict) -> None:
 def import_settings(source: Path, current: dict) -> dict:
     payload = json.loads(source.read_text(encoding="utf-8"))
     candidate = unwrap_settings_payload(payload)
+    if not isinstance(candidate, dict) or not candidate.keys() & (
+        current.keys() | {"StampProfile", "VerifyAfterSigning", "templateName", "template_name",
+                          "positionMode", "detached_only", "create_detached_sig"}
+    ):
+        raise ValueError("Файл не содержит настроек PDF Signer Nix.")
+    if "template_name" in candidate or "templateName" in candidate:
+        return merge_settings({**current, "stamp": stamp_to_payload(stamp_from_payload(candidate))})
     return merge_settings(candidate)
 
 
@@ -78,6 +85,9 @@ def merge_settings(payload: Any) -> dict:
     if not isinstance(candidate, dict):
         return merged
 
+    for key in ("last_output_dir", "signature_mode"):
+        if key in candidate and not isinstance(candidate[key], str):
+            raise ValueError(f"Неверное значение {key}")
     deep_update(merged, candidate)
     merged["signature_mode"] = _normalize_signature_mode(merged)
     merged["stamp"] = stamp_to_payload(stamp_from_payload(merged.get("stamp", {})))
@@ -106,7 +116,9 @@ def stamp_from_payload(payload: dict[str, Any] | StampSettings) -> StampSettings
         return payload.clone().normalize()
 
     builtin = builtin_stamp_settings()
-    source = dict(payload or {})
+    if not isinstance(payload, dict):
+        raise ValueError("Неверный формат профиля штампа.")
+    source = payload
     template_name = str(source.get("template_name") or source.get("templateName") or "").strip()
     size_mode = str(source.get("size_mode") or source.get("sizeMode") or "").strip()
     preset_name = str(source.get("name") or "").strip()
@@ -127,9 +139,9 @@ def stamp_from_payload(payload: dict[str, Any] | StampSettings) -> StampSettings
     stamp.specific_page = int(source.get("specific_page", source.get("SpecificPage", stamp.specific_page)) or stamp.specific_page)
     stamp.position = source.get("position", source.get("positionMode", stamp.position))
     stamp.auto_place = bool(source.get("auto_place", source.get("autoPlace", stamp.auto_place)))
-    stamp.x = float(source.get("x", source.get("customX", stamp.x)) or stamp.x)
-    stamp.y = float(source.get("y", source.get("customY", stamp.y)) or stamp.y)
-    stamp.margin = float(source.get("margin", source.get("Margin", stamp.margin)) or stamp.margin)
+    stamp.x = float(source.get("x", source.get("customX", stamp.x)))
+    stamp.y = float(source.get("y", source.get("customY", stamp.y)))
+    stamp.margin = float(source.get("margin", source.get("Margin", stamp.margin)))
     stamp.width_mm = float(source.get("width_mm", source.get("widthMm", stamp.width_mm)) or stamp.width_mm)
     stamp.height_mm = float(source.get("height_mm", source.get("heightMm", stamp.height_mm)) or stamp.height_mm)
     stamp.opacity = _parse_opacity(source.get("opacity", source.get("OpacityPercent", stamp.opacity)))
@@ -154,6 +166,8 @@ def stamp_from_payload(payload: dict[str, Any] | StampSettings) -> StampSettings
     stamp.custom_text = str(source.get("custom_text", source.get("customText", stamp.custom_text)) or "")
     stamp.logo_path = str(source.get("logo_path", source.get("logoPath", stamp.logo_path)) or "")
     stamp.logo_scale = _parse_logo_scale(source.get("logo_scale", source.get("logoScalePercent", stamp.logo_scale)))
+    if not 0 <= stamp.font_size <= 100 or not 0 <= stamp.min_font_size <= 100:
+        raise ValueError("Недопустимый размер шрифта.")
     return stamp.normalize()
 
 
